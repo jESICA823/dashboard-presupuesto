@@ -1,0 +1,759 @@
+import React, { useState, useMemo, useEffect } from 'react';
+import { 
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
+  PieChart, Pie, Cell
+} from 'recharts';
+import { FileSpreadsheet, X, AlertCircle, TrendingUp, DollarSign, Calendar, Filter, ChevronDown, CheckSquare, Square } from 'lucide-react';
+
+const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8', '#82ca9d', '#ffc658', '#ff7300', '#a4de6c', '#d0ed57', '#F08080', '#20B2AA'];
+
+export default function App() {
+  const [rawData, setRawData] = useState([]);
+  const [totalPresupuestoOficial, setTotalPresupuestoOficial] = useState(0);
+  const [mesSeleccionado, setMesSeleccionado] = useState('Todos');
+  const [error, setError] = useState(null);
+  const [isXlsxLoaded, setIsXlsxLoaded] = useState(false);
+  const [fileName, setFileName] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  const [categoriasSeleccionadas, setCategoriasSeleccionadas] = useState([]);
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+
+  useEffect(() => {
+    const originalConsoleError = console.error;
+    console.error = (...args) => {
+      const msg = args[0] && typeof args[0] === 'string' ? args[0] : '';
+      if (msg.includes('ODS number format may be incorrect')) {
+        return; 
+      }
+      originalConsoleError(...args);
+    };
+
+    if (!window.XLSX) {
+      const script = document.createElement('script');
+      script.src = "https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js";
+      script.onload = () => setIsXlsxLoaded(true);
+      document.body.appendChild(script);
+    } else {
+      setIsXlsxLoaded(true);
+    }
+
+    return () => {
+      console.error = originalConsoleError;
+    };
+  }, []);
+
+  const handleFileUpload = async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    setFileName(file.name);
+    setIsLoading(true);
+    setError(null);
+
+    try {
+      if (!window.XLSX) {
+        throw new Error("La librería de Excel no ha terminado de cargar. Intenta de nuevo en unos segundos.");
+      }
+
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const data = new Uint8Array(e.target.result);
+          const workbook = window.XLSX.read(data, { type: 'array' });
+          
+          let finalData = [];
+          let sumaTotalUSDOficial = 0;
+          let headersFoundAnywhere = false;
+
+          const monthMatchers = [
+            { id: "Enero", keys: ["enero", "jan", "january"] },
+            { id: "Febrero", keys: ["febrero", "feb", "february"] },
+            { id: "Marzo", keys: ["marzo", "mar", "march"] },
+            { id: "Abril", keys: ["abril", "apr", "april"] },
+            { id: "Mayo", keys: ["mayo", "may"] },
+            { id: "Junio", keys: ["junio", "jun", "june"] },
+            { id: "Julio", keys: ["julio", "jul", "july"] },
+            { id: "Agosto", keys: ["agosto", "aug", "august"] },
+            { id: "Septiembre", keys: ["septiembre", "sep", "september"] },
+            { id: "Octubre", keys: ["octubre", "oct", "october"] },
+            { id: "Noviembre", keys: ["noviembre", "nov", "november"] },
+            { id: "Diciembre", keys: ["diciembre", "dec", "december"] }
+          ];
+
+          const parseCurrency = (val) => {
+              if (val === undefined || val === null || val === '') return null;
+              if (typeof val === 'number') return val;
+              const str = String(val).trim();
+              if (str.includes('%')) return null; 
+              if (/[a-zA-Z]{3,}/.test(str) && !str.includes('$')) return null; 
+              const cleanStr = str.replace(/[$,\s]/g, '');
+              const num = parseFloat(cleanStr);
+              return !isNaN(num) && num >= 0 ? num : null;
+          };
+
+          for (let sheetName of workbook.SheetNames) {
+              const worksheet = workbook.Sheets[sheetName];
+              const jsonData = window.XLSX.utils.sheet_to_json(worksheet, { header: 1 });
+              
+              if (!jsonData || jsonData.length < 2) continue; 
+
+              let headerRowIdx = -1;
+              let foundMonths = [];
+
+              for (let i = 0; i < Math.min(jsonData.length, 50); i++) {
+                  const row = jsonData[i] || [];
+                  let tempMonths = [];
+                  row.forEach((cell, idx) => {
+                      if (!cell) return;
+                      const str = String(cell).toLowerCase().trim();
+                      const matched = monthMatchers.find(m => m.keys.includes(str));
+                      if (matched && !tempMonths.find(t => t.name === matched.id)) {
+                          tempMonths.push({ name: matched.id, col: idx });
+                      }
+                  });
+                  
+                  if (tempMonths.length >= 3) {
+                      headerRowIdx = i;
+                      foundMonths = tempMonths.sort((a, b) => a.col - b.col);
+                      break;
+                  }
+              }
+
+              if (headerRowIdx !== -1 && foundMonths.length > 0) {
+                  let catColIdx = 0;
+                  let descColIdx = 1;
+                  let totalUsdColIdx = -1;
+                  let hasCategorias = false;
+
+                  const hRow = jsonData[headerRowIdx] || [];
+                  const prevRow = headerRowIdx > 0 ? (jsonData[headerRowIdx - 1] || []) : [];
+                  const prevPrevRow = headerRowIdx > 1 ? (jsonData[headerRowIdx - 2] || []) : [];
+
+                  const searchCols = (rowArr) => {
+                      let cat = rowArr.findIndex(c => c && String(c).toLowerCase().includes('categor'));
+                      let desc = rowArr.findIndex(c => c && String(c).toLowerCase().includes('descrip'));
+                      let totalUsd = rowArr.findIndex(c => c && String(c).toLowerCase().includes('total usd'));
+                      return { cat, desc, totalUsd };
+                  };
+
+                  let found = searchCols(hRow);
+                  if (found.cat === -1 && found.desc === -1) found = searchCols(prevRow);
+                  if (found.cat === -1 && found.desc === -1) found = searchCols(prevPrevRow);
+
+                  if (found.cat !== -1) {
+                      catColIdx = found.cat;
+                      hasCategorias = true; 
+                  }
+                  if (found.desc !== -1) {
+                      descColIdx = found.desc;
+                  }
+                  if (found.totalUsd !== -1) {
+                      totalUsdColIdx = found.totalUsd;
+                  }
+
+                  if (!hasCategorias) continue;
+
+                  headersFoundAnywhere = true;
+                  let lastCategoria = "Sin Categoría"; 
+
+                  for (let rIdx = headerRowIdx + 1; rIdx < jsonData.length; rIdx++) {
+                      const row = jsonData[rIdx] || [];
+                      
+                      const catCell = row[catColIdx];
+                      if (catCell !== undefined && catCell !== null && String(catCell).trim() !== "") {
+                          lastCategoria = String(catCell).trim();
+                      }
+                      
+                      const descPrincipal = row[descColIdx] !== undefined && row[descColIdx] !== null ? String(row[descColIdx]).trim() : "";
+
+                      const catLower = lastCategoria.toLowerCase();
+
+                      if (totalUsdColIdx !== -1) {
+                          const valTotalUsd = parseCurrency(row[totalUsdColIdx]);
+                          if (valTotalUsd !== null) {
+                              sumaTotalUSDOficial += valTotalUsd;
+                          }
+                      }
+
+                      if (catLower.includes("comedor") || catLower.includes("uniforme") || catLower.includes("serv comedor") || catLower === "total" || catLower.includes("total general")) {
+                          continue; 
+                      }
+
+                      if (row.length < 2 && !descPrincipal) continue; 
+
+                      for (let mIdx = 0; mIdx < foundMonths.length; mIdx++) {
+                          const m = foundMonths[mIdx];
+                          const nextM = foundMonths[mIdx + 1];
+                          
+                          const startCol = m.col;
+                          const endCol = nextM ? nextM.col : Math.min(startCol + 5, row.length);
+
+                          let amount = 0;
+                          let extraDesc = [];
+
+                          for (let c = startCol; c < endCol; c++) {
+                              let val = parseCurrency(row[c]);
+                              
+                              if (val !== null && amount === 0) {
+                                  amount = val; 
+                              } else if (val === null && row[c]) {
+                                  const text = String(row[c]).trim();
+                                  if (text !== "" && !text.includes('%') && text !== "$" && /[a-zA-Z]{3,}/.test(text)) {
+                                      extraDesc.push(text);
+                                  }
+                              }
+                          }
+
+                          if (amount > 0) {
+                              let descripcionFinal = descPrincipal;
+                              if (extraDesc.length > 0) {
+                                  descripcionFinal = descripcionFinal 
+                                      ? `${descripcionFinal} - ${extraDesc.join(' | ')}` 
+                                      : extraDesc.join(' | ');
+                              }
+
+                              finalData.push({ 
+                                  id: `r${rIdx}-m${mIdx}-${Math.random().toString(36).substr(2, 9)}`, 
+                                  mes: m.name, 
+                                  categoria: lastCategoria, 
+                                  descripcion: descripcionFinal || "Gasto sin detalles", 
+                                  monto: amount 
+                              });
+                          }
+                      }
+                  }
+              }
+          }
+
+          if (!headersFoundAnywhere) {
+              throw new Error("No pude identificar los meses o la columna 'Categoría'. Revisa que el archivo sea el correcto.");
+          }
+
+          if (finalData.length === 0) {
+              throw new Error("Se leyó el archivo pero no se encontraron gastos válidos.");
+          }
+
+          setRawData(finalData);
+          setTotalPresupuestoOficial(sumaTotalUSDOficial);
+          setMesSeleccionado('Todos');
+
+        } catch (err) {
+          console.error(err);
+          setError(err.message || "Error al procesar el archivo. Asegúrate de que tiene el formato correcto.");
+        } finally {
+          setIsLoading(false);
+        }
+      };
+
+      reader.onerror = () => {
+        setError("Hubo un error al leer el archivo en el navegador.");
+        setIsLoading(false);
+      };
+
+      reader.readAsArrayBuffer(file);
+    } catch (err) {
+      console.error(err);
+      setError("Error general: " + err.message);
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (rawData.length > 0) {
+      const unicas = [...new Set(rawData.map(d => d.categoria))];
+      setCategoriasSeleccionadas(unicas);
+    } else {
+      setCategoriasSeleccionadas([]);
+    }
+  }, [rawData]);
+
+  const clearData = () => {
+    setRawData([]);
+    setTotalPresupuestoOficial(0);
+    setFileName('');
+    setMesSeleccionado('Todos');
+    setCategoriasSeleccionadas([]);
+    setError(null);
+  };
+
+  const categoriasDisponibles = useMemo(() => {
+    return [...new Set(rawData.map(d => d.categoria))].sort();
+  }, [rawData]);
+
+  const toggleCategoria = (cat) => {
+    if (categoriasSeleccionadas.includes(cat)) {
+      setCategoriasSeleccionadas(categoriasSeleccionadas.filter(c => c !== cat));
+    } else {
+      setCategoriasSeleccionadas([...categoriasSeleccionadas, cat]);
+    }
+  };
+
+  const toggleTodas = () => {
+    if (categoriasSeleccionadas.length === categoriasDisponibles.length) {
+      setCategoriasSeleccionadas([]);
+    } else {
+      setCategoriasSeleccionadas(categoriasDisponibles);
+    }
+  };
+
+  const datosFiltrados = useMemo(() => {
+    let filtrados = rawData;
+    if (mesSeleccionado !== 'Todos') {
+      filtrados = filtrados.filter(d => d.mes === mesSeleccionado);
+    }
+    return filtrados.filter(d => categoriasSeleccionadas.includes(d.categoria));
+  }, [rawData, mesSeleccionado, categoriasSeleccionadas]);
+
+  const gastosPorCategoria = useMemo(() => {
+    const agrupado = datosFiltrados.reduce((acc, curr) => {
+      acc[curr.categoria] = (acc[curr.categoria] || 0) + curr.monto;
+      return acc;
+    }, {});
+    
+    return Object.keys(agrupado)
+      .map(key => ({ nombre: key, total: agrupado[key] }))
+      .sort((a, b) => b.total - a.total);
+  }, [datosFiltrados]);
+
+  const gastosPorMesParaCategoria = useMemo(() => {
+    const ordenMeses = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+    const agrupado = datosFiltrados.reduce((acc, curr) => {
+      acc[curr.mes] = (acc[curr.mes] || 0) + curr.monto;
+      return acc;
+    }, {});
+
+    return ordenMeses
+      .filter(m => agrupado[m] !== undefined)
+      .map(m => ({ mes: m, total: agrupado[m] }));
+  }, [datosFiltrados]);
+
+  const gastosPorDescripcionParaCategoria = useMemo(() => {
+    const agrupado = datosFiltrados.reduce((acc, curr) => {
+      const desc = curr.descripcion || "Sin descripción";
+      acc[desc] = (acc[desc] || 0) + curr.monto;
+      return acc;
+    }, {});
+
+    return Object.keys(agrupado)
+      .map(key => ({ descripcion: key, total: agrupado[key] }))
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 10);
+  }, [datosFiltrados]);
+
+  const categoriaTop = gastosPorCategoria.length > 0 ? gastosPorCategoria[0] : null;
+
+  const totalGasto = useMemo(() => {
+    return datosFiltrados.reduce((sum, item) => sum + item.monto, 0);
+  }, [datosFiltrados]);
+
+  const totalPresupuestoAnual = totalPresupuestoOficial > 0 
+    ? totalPresupuestoOficial 
+    : rawData.reduce((sum, item) => sum + item.monto, 0);
+
+  const porcentajeUsado = totalPresupuestoAnual > 0 
+    ? ((totalGasto / totalPresupuestoAnual) * 100).toFixed(1) 
+    : 0;
+
+  const mesesDisponibles = useMemo(() => {
+    const meses = [...new Set(rawData.map(d => d.mes))];
+    const ordenMeses = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+    return meses.sort((a, b) => ordenMeses.indexOf(a) - ordenMeses.indexOf(b));
+  }, [rawData]);
+
+  const formatoMoneda = (valor) => {
+    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(valor);
+  };
+
+  if (rawData.length === 0) {
+    return (
+      <div className="min-h-screen bg-slate-50 p-8 flex flex-col items-center justify-center font-sans">
+        <div className="bg-white p-10 rounded-2xl shadow-xl max-w-md w-full text-center border border-slate-100">
+          <div className="bg-blue-100 w-20 h-20 rounded-full flex items-center justify-center mx-auto mb-6">
+            <FileSpreadsheet className="text-blue-600 w-10 h-10" />
+          </div>
+          <h1 className="text-2xl font-bold text-slate-800 mb-2">Dashboard de Presupuesto</h1>
+          <p className="text-slate-500 mb-8 text-sm">Sube tu archivo de Excel o .ods para generar el análisis.</p>
+          
+          {error && (
+            <div className="mb-6 p-4 bg-red-50 text-red-700 rounded-lg text-sm flex items-start text-left border border-red-100">
+              <AlertCircle className="w-5 h-5 mr-2 flex-shrink-0 mt-0.5" />
+              <p>{error}</p>
+            </div>
+          )}
+
+          <label className={`relative block w-full cursor-pointer bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-4 rounded-xl shadow-md transition-all ${!isXlsxLoaded || isLoading ? 'opacity-50 cursor-not-allowed' : ''}`}>
+            {isLoading ? 'Leyendo Excel...' : (!isXlsxLoaded ? 'Cargando lector...' : 'Subir Archivo de Gastos')}
+            <input 
+              type="file" 
+              className="hidden" 
+              accept=".xlsx, .xls, .csv, .ods" 
+              onChange={handleFileUpload}
+              disabled={!isXlsxLoaded || isLoading}
+            />
+          </label>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 p-4 md:p-8 font-sans text-slate-800">
+      
+      {/* HEADER */}
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 gap-4">
+        <div>
+          <h1 className="text-3xl font-bold text-slate-900 tracking-tight">Dashboard de Presupuesto</h1>
+          <p className="text-slate-500 flex items-center gap-2 mt-1">
+            <FileSpreadsheet className="w-4 h-4" />
+            Mostrando datos de: <span className="font-medium text-slate-700">{fileName}</span>
+          </p>
+        </div>
+        <button 
+          onClick={clearData}
+          className="flex items-center gap-2 text-sm text-slate-600 hover:text-red-600 bg-white px-4 py-2 rounded-lg shadow-sm border border-slate-200 transition-colors"
+        >
+          <X className="w-4 h-4" /> Cambiar Archivo
+        </button>
+      </div>
+
+      {/* FILTROS */}
+      <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-100 mb-8 flex flex-col md:flex-row gap-4 justify-between items-start md:items-center relative z-20">
+        <div className="flex items-center gap-2 overflow-x-auto w-full md:w-auto pb-2 md:pb-0">
+          <Calendar className="w-5 h-5 text-slate-400 mr-2 flex-shrink-0" />
+          <span className="text-sm font-semibold text-slate-400 uppercase tracking-wider mr-2 flex-shrink-0">Periodo</span>
+          <button
+            onClick={() => setMesSeleccionado('Todos')}
+            className={`px-4 py-2 rounded-full text-sm font-medium transition-all flex-shrink-0 ${
+              mesSeleccionado === 'Todos' ? 'bg-blue-600 text-white shadow-md' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            Todos
+          </button>
+          {mesesDisponibles.map(mes => (
+            <button
+              key={mes}
+              onClick={() => setMesSeleccionado(mes)}
+              className={`px-4 py-2 rounded-full text-sm font-medium transition-all flex-shrink-0 ${
+                mesSeleccionado === mes ? 'bg-blue-600 text-white shadow-md' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              {mes}
+            </button>
+          ))}
+        </div>
+
+        <div className="relative">
+          <button 
+            onClick={() => setIsDropdownOpen(!isDropdownOpen)} 
+            className="flex items-center gap-2 bg-white border border-slate-200 px-4 py-2 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors shadow-sm"
+          >
+            <Filter className="w-4 h-4 text-slate-500" />
+            Categorías ({categoriasSeleccionadas.length}/{categoriasDisponibles.length})
+            <ChevronDown className="w-4 h-4 text-slate-500" />
+          </button>
+          
+          {isDropdownOpen && (
+            <div className="absolute top-full mt-2 right-0 w-72 bg-white border border-slate-200 shadow-xl rounded-xl p-3 z-50 max-h-80 overflow-y-auto">
+              <div 
+                className="flex items-center gap-3 p-2 hover:bg-slate-50 rounded-lg cursor-pointer mb-2 border-b border-slate-100"
+                onClick={toggleTodas}
+              >
+                {categoriasSeleccionadas.length === categoriasDisponibles.length ? <CheckSquare className="w-5 h-5 text-emerald-600" /> : <Square className="w-5 h-5 text-slate-300" />}
+                <span className="font-bold text-slate-700 text-sm">(Seleccionar Todas)</span>
+              </div>
+              {categoriasDisponibles.map(cat => (
+                <div 
+                  key={cat} 
+                  className="flex items-center gap-3 p-2 hover:bg-slate-50 rounded-lg cursor-pointer transition-colors"
+                  onClick={() => toggleCategoria(cat)}
+                >
+                   {categoriasSeleccionadas.includes(cat) ? <CheckSquare className="w-5 h-5 text-emerald-600" /> : <Square className="w-5 h-5 text-slate-300" />}
+                   <span className="text-slate-600 text-sm truncate" title={cat}>{cat}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* KPIS */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8 relative z-10">
+        
+        {/* KPI 1 */}
+        <div className="bg-gradient-to-br from-blue-600 to-indigo-700 rounded-2xl p-6 text-white shadow-lg relative overflow-hidden">
+          <div className="absolute -right-6 -top-6 w-32 h-32 bg-white/10 rounded-full blur-2xl"></div>
+          <h3 className="text-blue-100 text-sm font-semibold uppercase tracking-wider mb-2 z-10 relative">Gasto Filtrado</h3>
+          <div className="flex items-baseline gap-2 z-10 relative">
+            <span className="text-3xl lg:text-4xl font-extrabold tracking-tight">{formatoMoneda(totalGasto)}</span>
+          </div>
+          <div className="absolute right-4 bottom-4 opacity-20">
+            <DollarSign className="w-16 h-16" />
+          </div>
+        </div>
+
+        {/* KPI 2 */}
+        <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 relative overflow-hidden">
+           <div className="absolute -right-6 -top-6 w-32 h-32 bg-emerald-50 rounded-full blur-xl"></div>
+          <h3 className="text-slate-500 text-sm font-semibold uppercase tracking-wider mb-2 relative z-10">Mayor Gasto ({mesSeleccionado})</h3>
+          {categoriaTop ? (
+            <div className="relative z-10">
+              <p className="text-xl font-bold text-slate-800 mt-2 truncate" title={categoriaTop.nombre}>{categoriaTop.nombre}</p>
+              <div className="flex items-center gap-3 mt-2">
+                <span className="text-emerald-600 font-bold text-lg">{formatoMoneda(categoriaTop.total)}</span>
+                <span className="bg-slate-100 text-slate-500 text-xs px-2 py-1 rounded-md font-medium">
+                  {((categoriaTop.total / (totalGasto || 1)) * 100).toFixed(1)}% del filtrado
+                </span>
+              </div>
+            </div>
+          ) : (
+            <p className="text-slate-400 mt-4 relative z-10">No hay datos</p>
+          )}
+          <div className="absolute right-4 top-4 bg-emerald-100 p-2 rounded-lg">
+             <TrendingUp className="w-5 h-5 text-emerald-600" />
+          </div>
+        </div>
+
+        {/* KPI 3 (% Presupuesto Usado) */}
+        <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 flex items-center gap-4 relative overflow-hidden">
+          <div className="relative w-16 h-16 lg:w-20 lg:h-20 flex-shrink-0">
+            <svg className="w-full h-full transform -rotate-90" viewBox="0 0 36 36">
+              <path
+                className="text-slate-100"
+                d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="4"
+              />
+              <path
+                className="text-emerald-500 transition-all duration-1000 ease-in-out"
+                strokeDasharray={`${Math.min(porcentajeUsado, 100)}, 100`}
+                d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="4"
+                strokeLinecap="round"
+              />
+            </svg>
+            <div className="absolute inset-0 flex items-center justify-center">
+              <span className="text-xs lg:text-sm font-bold text-slate-700">{porcentajeUsado}%</span>
+            </div>
+          </div>
+          <div>
+            <h3 className="text-xs lg:text-sm font-bold text-slate-500 tracking-wide uppercase mb-1">% Presupuesto Usado</h3>
+            <p className="text-xs text-slate-400 leading-tight">
+              Calculado vs. Total USD Anual<br/>
+              <span className="font-semibold text-slate-600">({formatoMoneda(totalPresupuestoAnual)})</span>
+            </p>
+          </div>
+        </div>
+
+      </div>
+
+      {/* SECCIÓN BALANCE PRESUPUESTAL */}
+      <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 mb-8 relative overflow-hidden">
+        <div className="absolute top-0 left-0 w-2 h-full bg-blue-500"></div>
+        <h3 className="text-lg font-bold text-slate-800 mb-4 ml-2">Balance General del Presupuesto</h3>
+        
+        <div className="flex flex-col md:flex-row justify-between items-end mb-3 ml-2">
+          <div>
+            <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Presupuesto Gastado (Acumulado)</p>
+            <p className="text-3xl font-bold text-blue-600">{formatoMoneda(totalGasto)}</p>
+          </div>
+          <div className="text-left md:text-right mt-4 md:mt-0">
+            <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Presupuesto Total USD (Columna Oficial)</p>
+            <p className="text-2xl font-bold text-slate-800">{formatoMoneda(totalPresupuestoAnual)}</p>
+          </div>
+        </div>
+
+        <div className="w-full bg-slate-100 h-4 rounded-full overflow-hidden ml-2 mb-2 relative">
+          <div 
+            className="bg-gradient-to-r from-blue-500 to-indigo-500 h-full rounded-full transition-all duration-1000 ease-out"
+            style={{ width: `${Math.min(porcentajeUsado, 100)}%` }}
+          ></div>
+        </div>
+        
+        <div className="flex justify-between items-center ml-2 text-sm">
+          <span className="font-medium text-slate-500">
+            {porcentajeUsado}% utilizado del total
+          </span>
+          <span className="font-medium text-slate-500">
+            Disponible restante: <span className="text-emerald-600 font-bold">{formatoMoneda(Math.max(0, totalPresupuestoAnual - totalGasto))}</span>
+          </span>
+        </div>
+      </div>
+
+      {/* GRÁFICAS GENERALES */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">
+        <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 lg:col-span-2">
+          <h3 className="text-lg font-bold text-slate-800 mb-1">Historial por Categoría</h3>
+          <p className="text-sm text-slate-500 mb-6">Visualización del gasto acumulado por categoría</p>
+          <div className="h-72 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={gastosPorCategoria} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                <XAxis dataKey="nombre" axisLine={false} tickLine={false} tick={{fill: '#64748b', fontSize: 11}} interval={0} angle={-20} textAnchor="end" />
+                <YAxis axisLine={false} tickLine={false} tick={{fill: '#64748b', fontSize: 12}} tickFormatter={(value) => `$${value / 1000}k`} />
+                <Tooltip 
+                  cursor={{fill: '#f8fafc'}}
+                  contentStyle={{borderRadius: '12px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)'}}
+                  formatter={(value) => formatoMoneda(value)}
+                />
+                <Bar dataKey="total" fill="#3b82f6" radius={[4, 4, 0, 0]} maxBarSize={50}>
+                  {gastosPorCategoria.map((entry, index) => (
+                    <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100">
+           <h3 className="text-lg font-bold text-slate-800 mb-1">Distribución por Categoría</h3>
+           <p className="text-sm text-slate-500 mb-6">{mesSeleccionado === 'Todos' ? 'Todos los meses acumulados' : `Gasto de ${mesSeleccionado}`}</p>
+           <div className="h-64 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <PieChart>
+                <Pie
+                  data={gastosPorCategoria}
+                  cx="50%"
+                  cy="50%"
+                  innerRadius={60}
+                  outerRadius={80}
+                  paddingAngle={5}
+                  dataKey="total"
+                >
+                  {gastosPorCategoria.map((entry, index) => (
+                    <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                  ))}
+                </Pie>
+                <Tooltip formatter={(value) => formatoMoneda(value)} />
+                <Legend 
+                  layout="horizontal" 
+                  verticalAlign="bottom" 
+                  align="center" 
+                  wrapperStyle={{fontSize: '11px', paddingTop: '20px'}}
+                  formatter={(value, entry) => {
+                    const { payload } = entry;
+                    return payload.nombre || value;
+                  }}
+                />
+              </PieChart>
+            </ResponsiveContainer>
+           </div>
+        </div>
+      </div>
+
+      {/* NUEVAS GRÁFICAS ESPECÍFICAS CUANDO SE SELECCIONAN CATEGORÍAS */}
+      {categoriasSeleccionadas.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
+          
+          {/* Gráfica de Gasto por Mes para la(s) categoría(s) seleccionada(s) */}
+          <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100">
+            <h3 className="text-lg font-bold text-slate-800 mb-1">Evolución Mensual ({categoriasSeleccionadas.length === 1 ? categoriasSeleccionadas[0] : 'Categorías Seleccionadas'})</h3>
+            <p className="text-sm text-slate-500 mb-6">Comportamiento del gasto mes a mes</p>
+            <div className="h-72 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={gastosPorMesParaCategoria} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                  <XAxis dataKey="mes" axisLine={false} tickLine={false} tick={{fill: '#64748b', fontSize: 11}} />
+                  <YAxis axisLine={false} tickLine={false} tick={{fill: '#64748b', fontSize: 12}} tickFormatter={(value) => `$${value / 1000}k`} />
+                  <Tooltip 
+                    cursor={{fill: '#f8fafc'}}
+                    contentStyle={{borderRadius: '12px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)'}}
+                    formatter={(value) => formatoMoneda(value)}
+                  />
+                  <Bar dataKey="total" fill="#00C49F" radius={[4, 4, 0, 0]} maxBarSize={45} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          {/* Gráfica de Gasto por Descripción para la(s) categoría(s) seleccionada(s) */}
+          <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100">
+            <h3 className="text-lg font-bold text-slate-800 mb-1">Desglose por Concepto / Descripción</h3>
+            <p className="text-sm text-slate-500 mb-6">En qué se está gastando dentro de la(s) categoría(s)</p>
+            <div className="h-72 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart layout="vertical" data={gastosPorDescripcionParaCategoria} margin={{ top: 10, right: 10, left: 140, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#e2e8f0" />
+                  <XAxis type="number" axisLine={false} tickLine={false} tick={{fill: '#64748b', fontSize: 12}} tickFormatter={(value) => `$${value / 1000}k`} />
+                  <YAxis 
+                    dataKey="descripcion" 
+                    type="category" 
+                    width={130} 
+                    axisLine={false} 
+                    tickLine={false} 
+                    tick={{fill: '#64748b', fontSize: 10}} 
+                    tickFormatter={(val) => val.length > 22 ? `${val.substring(0, 22)}...` : val}
+                  />
+                  <Tooltip 
+                    cursor={{fill: '#f8fafc'}}
+                    contentStyle={{borderRadius: '12px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)'}}
+                    formatter={(value) => formatoMoneda(value)}
+                  />
+                  <Bar dataKey="total" fill="#8884d8" radius={[0, 4, 4, 0]} maxBarSize={25}>
+                    {gastosPorDescripcionParaCategoria.map((entry, index) => (
+                      <Cell key={`cell-desc-${index}`} fill={COLORS[index % COLORS.length]} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+        </div>
+      )}
+
+      {/* TABLA DE DATOS */}
+      <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
+        <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
+          <div>
+            <h3 className="text-lg font-bold text-slate-800">Desglose de Gastos</h3>
+            <p className="text-sm text-slate-500">Detalle de cada transacción</p>
+          </div>
+          <span className="bg-blue-100 text-blue-700 text-xs font-bold px-3 py-1 rounded-full">
+            {datosFiltrados.length} registros
+          </span>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="bg-white border-b border-slate-200">
+                <th className="py-4 px-6 text-xs font-semibold text-slate-400 uppercase tracking-wider w-1/4">Categoría</th>
+                <th className="py-4 px-6 text-xs font-semibold text-slate-400 uppercase tracking-wider w-1/2">Descripción</th>
+                <th className="py-4 px-6 text-xs font-semibold text-slate-400 uppercase tracking-wider text-right w-1/4">Monto</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {datosFiltrados.map((item) => (
+                <tr key={item.id} className="hover:bg-slate-50 transition-colors">
+                  <td className="py-4 px-6">
+                    <span className="inline-block px-3 py-1 bg-slate-100 text-slate-700 rounded-md text-sm font-medium">
+                      {item.categoria}
+                    </span>
+                  </td>
+                  <td className="py-4 px-6">
+                    <p className="text-sm text-slate-800">{item.descripcion}</p>
+                    <p className="text-xs text-slate-400 mt-1 uppercase font-semibold">{item.mes}</p>
+                  </td>
+                  <td className="py-4 px-6 text-right font-semibold text-slate-800 whitespace-nowrap">
+                    {formatoMoneda(item.monto)}
+                  </td>
+                </tr>
+              ))}
+              {datosFiltrados.length === 0 && (
+                <tr>
+                  <td colSpan="3" className="py-8 text-center text-slate-400">
+                    No se encontraron gastos con los filtros actuales.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+    </div>
+  );
+}
